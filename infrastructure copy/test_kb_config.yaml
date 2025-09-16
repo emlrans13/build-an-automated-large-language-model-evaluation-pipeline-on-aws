@@ -1,0 +1,22 @@
+# Test Knowledge Base configuration based on AWS CloudFormation documentation
+# https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-bedrock-knowledgebase.html
+
+KnowledgeBaseTest:
+  Type: AWS::Bedrock::KnowledgeBase
+  Properties:
+    Name: "TestKnowledgeBase"
+    Description: "Test Knowledge Base"
+    RoleArn: "arn:aws:iam::123456789012:role/TestRole"
+    KnowledgeBaseConfiguration:
+      Type: "VECTOR"
+      VectorKnowledgeBaseConfiguration:
+        EmbeddingModelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0"
+    StorageConfiguration:
+      Type: "OPENSEARCH_SERVERLESS"
+      OpensearchServerlessConfiguration:
+        CollectionArn: "arn:aws:aoss:us-east-1:123456789012:collection/test"
+        VectorIndexName: "test-index"
+        FieldMapping:
+          VectorField: "bedrock-knowledge-base-default-vector"
+          TextField: "AMAZON_BEDROCK_TEXT_CHUNK"
+          MetadataField: "AMAZON_BEDROCK_METADATA"

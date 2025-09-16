@@ -1,0 +1,1384 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: The model and prompt evaluation solution
+Parameters:
+  ProjectName:
+    AllowedPattern: '[A-Za-z0-9-]{1,16}'
+    ConstraintDescription: >-
+      Maximum of 22 alphanumeric characters. Can include hyphens (-), but not
+      spaces. Must be unique within your account in an AWS Region.
+    Description: Project Name used to identify your resources
+    MaxLength: '16'
+    MinLength: '1'
+    Type: String
+    Default: LLM-Eval
+  TrainingURL:
+    Type: String
+    Description: the training image
+  MetricPrefix:
+    Type: String
+    Default: fmeval
+
+  CollectionName:
+    Type: String
+    Default: knowledgebasecollection
+
+  IndexName:
+    Type: String
+    Default: kbindex
+
+
+Resources:
+
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Join [ '', [ !Ref ProjectName, SagemakerRole ] ]
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        # TODO narrow down
+        - 'arn:aws:iam::aws:policy/AmazonSageMakerFullAccess'
+        - 'arn:aws:iam::aws:policy/AmazonS3FullAccess'
+        - 'arn:aws:iam::aws:policy/AmazonBedrockFullAccess'
+        # Removed problematic policy: AmazonSageMakerServiceCatalogProductsExecutionRole
+        # - 'arn:aws:iam::aws:policy/service-role/AmazonSageMakerServiceCatalogProductsExecutionRole'
+          # - 'arn:aws:iam::aws:policy/AdministratorAccess'
+  # A role for the containers
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Join [ '', [ !Ref ProjectName, TaskRole ] ]
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:PutObject'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                  - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+
+  EvaluationBucket:
+    Type: 'AWS::S3::Bucket'
+    Properties:
+      BucketName:
+        Fn::Sub: 'llm-evaluation-${AWS::AccountId}-${AWS::Region}'
+
+  LLMInvocationStatesExecutionRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Principal:
+              Service:
+                - !Sub states.${AWS::Region}.amazonaws.com
+            Action: "sts:AssumeRole"
+      Path: "/"
+      Policies:
+        - PolicyName: LambdaExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "lambda:InvokeFunction"
+                Resource:
+                  - !GetAtt InvokeLLM.Arn
+                  - !GetAtt ConvertToJson.Arn
+                  - !GetAtt InvokeResultSummary.Arn
+                  - !GetAtt EvaluateLLM.Arn
+                  - !GetAtt ValidateLLMEvaluateInput.Arn
+                  - !GetAtt FMEvalValidationInput.Arn
+                  - !GetAtt EvaluateMetric.Arn
+                  - !GetAtt REGASLambdaEvaluation.Arn
+                  - !GetAtt REGASLambdaEvaluationPreprocess.Arn
+        - PolicyName: StatesLogPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DeleteResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                  - logs:CreateLogGroup
+                Resource: "*"
+        - PolicyName: S3Permission
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:*Object
+                Resource:
+                  - !Sub  "arn:aws:s3:::${EvaluationBucket}/*"
+
+  InvokeLLMStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: Invoke-LLM
+      DefinitionString:
+        Fn::Sub:
+          - |-
+            {
+              "Comment": "Invoke LLM",
+              "StartAt": "GetPrompts",
+              "States": {
+                "GetPrompts": {
+                  "Type": "Task",
+                  "Parameters": {
+                    "Bucket.$": "$.question_bucket",
+                    "Key.$": "$.question_key"
+                  },
+                  "Resource": "arn:aws:states:::aws-sdk:s3:getObject",
+                  "ResultSelector": {
+                    "prompts.$": "$.Body"
+                  },
+                  "ResultPath": "$.prompts",
+                  "Next": "convert_to_json"
+                },
+                "convert_to_json": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "OutputPath": "$.Payload",
+                  "Parameters": {
+                    "FunctionName": "${ConvertToJsonLambdaArn}",
+                    "Payload": {
+                      "executionId.$": "$$.Execution.Id",
+                      "input.$": "$"
+                    }
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "Map"
+                },
+                "Map": {
+                  "Type": "Map",
+                  "ItemProcessor": {
+                    "ProcessorConfig": {
+                      "Mode": "INLINE"
+                    },
+                    "StartAt": "invoke_llm",
+                    "States": {
+                      "invoke_llm": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:states:::lambda:invoke",
+                        "OutputPath": "$.Payload",
+                        "Parameters": {
+                          "Payload.$": "$",
+                          "FunctionName": "${InvokeLambdaArn}"
+                        },
+                        "Retry": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "IntervalSeconds": 1,
+                            "MaxAttempts": 1,
+                            "BackoffRate": 2
+                          }
+                        ],
+                        "Catch": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "Next": "NoResult",
+                            "ResultPath": null
+                          }
+                        ],
+                        "End": true
+                      },
+                      "NoResult": {
+                        "Type": "Succeed"
+                      }
+                    }
+                  },
+                  "ItemsPath": "$.result",
+                  "MaxConcurrency": 3,
+                  "Next": "InvokeSummary"
+                },
+                "InvokeSummary": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "OutputPath": "$.Payload",
+                  "Parameters": {
+                    "Payload.$": "$",
+                    "FunctionName": "${InvokeSummaryLambdaArn}"
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "End": true
+                }
+              }
+            }
+          - {
+            InvokeLambdaArn: !GetAtt InvokeLLM.Arn,
+            ConvertToJsonLambdaArn: !GetAtt ConvertToJson.Arn,
+            InvokeSummaryLambdaArn: !GetAtt InvokeResultSummary.Arn
+          }
+      RoleArn: !GetAtt LLMInvocationStatesExecutionRole.Arn
+
+  LLMIEvaluationStatesExecutionRole:
+    Type: "AWS::IAM::Role"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: "Allow"
+            Principal:
+              Service:
+                - !Sub states.${AWS::Region}.amazonaws.com
+            Action: "sts:AssumeRole"
+      Path: "/"
+      Policies:
+        - PolicyName: LambdaExecutionPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "lambda:InvokeFunction"
+                Resource:
+                  - !GetAtt EvaluateLLM.Arn
+                  - !GetAtt ValidateLLMEvaluateInput.Arn
+                  - !GetAtt FMEvalValidationInput.Arn
+                  - !GetAtt EvaluateMetric.Arn
+                  - !GetAtt REGASLambdaEvaluation.Arn
+                  - !GetAtt REGASLambdaEvaluationPreprocess.Arn
+              - Effect: Allow
+                Action:
+                  - "states:StartExecution"
+                  - "states:DescribeExecution"
+                  - "states:StopExecution"
+                Resource: "*"
+        - PolicyName: StatesLogPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutResourcePolicy
+                  - logs:DeleteResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                  - logs:CreateLogGroup
+                Resource: 
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/states/Evaluate-LLM*:*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/states/Evaluate-LLMEval*:*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/states/Evaluate-FMEval*:*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/states/Evaluate-RAGASEval*:*"
+        - PolicyName: EventBridgePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - events:PutTargets
+                  - events:PutRule
+                  - events:DescribeRule
+                  - events:DeleteRule
+                  - events:RemoveTargets
+                  - events:ListTargetsByRule
+                Resource: "*"
+
+  EvaluateLLMStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    DependsOn: [LLMEvalStateMachine, FMEvalStateMachine, EvaluateLLMStateMachineRAGAS]
+    Properties:
+      StateMachineName: Evaluate-LLM
+      DefinitionString:
+        Fn::Sub:
+          - |-
+            {
+              "Comment": "Evaluate state machine",
+              "StartAt": "Parallel",
+              "States": {
+                "Parallel": {
+                  "Type": "Parallel",
+                  "Branches": [
+                    {
+                      "StartAt": "RAGAS Evaluation",
+                      "States": {
+                        "RAGAS Evaluation": {
+                          "Type": "Task",
+                          "Resource": "arn:aws:states:::states:startExecution.sync:2",
+                          "Parameters": {
+                            "StateMachineArn": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Evaluate-RAGASEval",
+                            "Input.$": "$"
+                          },
+                          "End": true
+                        }
+                      }
+                    },
+                    {
+                      "StartAt": "LLEval Evaluation",
+                      "States": {
+                        "LLEval Evaluation": {
+                          "Type": "Task",
+                          "Resource": "arn:aws:states:::states:startExecution.sync:2",
+                          "Parameters": {
+                            "StateMachineArn": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Evaluate-LLMEval",
+                            "Input.$": "$"
+                          },
+                          "End": true
+                        }
+                      }
+                    },
+                    {
+                      "StartAt": "FMEval Evaluation",
+                      "States": {
+                        "FMEval Evaluation": {
+                          "Type": "Task",
+                          "Resource": "arn:aws:states:::states:startExecution.sync:2",
+                          "Parameters": {
+                            "StateMachineArn": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Evaluate-FMEval",
+                            "Input.$": "$"
+                          },
+                          "End": true
+                        }
+                      }
+                    }
+                  ],
+                  "End": true
+                }
+              }
+            }
+          - {}
+      RoleArn: !GetAtt LLMIEvaluationStatesExecutionRole.Arn
+
+  InvokeLLM:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: invoke_llm_lambda
+      Handler: invoke_llm_handler.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 10240
+      Timeout: 900
+      EphemeralStorage:
+        Size: 1024
+      Environment:
+        Variables:
+          ResultBucket: !Sub '${EvaluationBucket}'
+          LIB_BUCKET: !Sub 'eval-${AWS::AccountId}-${AWS::Region}'
+          LIB_FILE: "lambda_extra_package.zip"
+          KB_ID: !Ref KnowledgeBaseWithAoss
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - sagemaker:InvokeEndpoint
+              Resource: '*'
+
+  InvokeResultSummary:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: invoke_llm_result_summary
+      Handler: invoke_llm_result_summary.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 30
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Environment:
+        Variables:
+          ResultBucket: !Sub '${EvaluationBucket}'
+      Policies:
+        - AWSLambdaExecute
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+
+  EvaluateLLM:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: evaluate_llm_lambda
+      Handler: evaluate_llm_handler.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 10240
+      EphemeralStorage:
+        Size: 1024
+
+      Environment:
+        Variables:
+          ResultBucket: !Sub '${EvaluationBucket}'
+          LIB_BUCKET: !Sub 'eval-${AWS::AccountId}-${AWS::Region}'
+          LIB_FILE: "lambda_extra_package.zip"
+          ResultDatabase: !Ref ResultDatabase
+      Timeout: 200
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SolutionTableDDB.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - sagemaker:InvokeEndpoint
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - glue:GetTable
+                - glue:GetDatabase
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:BatchCreatePartition
+              Resource: 
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${ResultDatabase}'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${ResultDatabase}/*'
+
+  EvaluateMetric:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: evaluate_metrics_lambda
+      Handler: eval_metrics.lambda_handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Environment:
+        Variables:
+          Bucket: !Sub '${EvaluationBucket}'
+          TrainingURL: !Ref TrainingURL
+          MetricPrefix: !Ref MetricPrefix
+          SagemakerRoleArn: !GetAtt SageMakerRole.Arn
+      Timeout: 200
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - AmazonSageMakerFullAccess
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SolutionTableDDB.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - sagemaker:CreateTrainingJob
+                - sagemaker:DescribeTrainingJob
+              Resource: !Sub 'arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/*'
+
+  ConvertToJson:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: invoke_llm_convert_to_json
+      Handler: invoke_llm_convert_to_json.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 5
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Policies:
+        - AWSLambdaExecute
+
+  ValidateLLMEvaluateInput:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: evaluate_llm_input_validation
+      Handler: evaluate_llm_input_validation.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 5
+      Policies:
+        - AWSLambdaExecute
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SolutionTableDDB.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+
+  FMEvalValidationInput:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: fmeval_input_preprocessor
+      Handler: fmeval_input_preprocessor.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 5
+      Policies:
+        - AWSLambdaExecute
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SolutionTableDDB.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+
+  EvaluationResultSummary:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: evaluate_llm_result_summary
+      Handler: evaluate_llm_result_summary.handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 30
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Environment:
+        Variables:
+          ResultBucket: !Sub '${EvaluationBucket}'
+          ResultDatabase: !Ref ResultDatabase
+      Policies:
+        - AWSLambdaExecute
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+            - Effect: Allow
+              Action:
+                - glue:GetTable
+                - glue:GetDatabase
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:BatchCreatePartition
+              Resource: 
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${ResultDatabase}'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${ResultDatabase}/*'
+
+  RESTAPIStartSF:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: Prod
+      Cors:
+        AllowMethods: "'POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
+        AllowOrigin: "'*'"
+        MaxAge: "'300'"
+
+
+  RESTAPIStartSFLambda:
+    Type: AWS::Serverless::Function
+    DependsOn: [InvokeLLMStateMachine, EvaluateLLMStateMachine]
+    Properties:
+      FunctionName: llm_eval_solution_start_sf
+      Handler: start_sf.lambda_handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 1024
+      Timeout: 30
+      Environment:
+        Variables:
+          INVOKE_STATE_MACHINE_ARN: !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Invoke-LLM"
+          EVALUATE_STATE_MACHINE_ARN: !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Evaluate-LLM"
+      Policies:
+        - AWSLambdaExecute
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource:
+                - !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Invoke-LLM"
+                - !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:Evaluate-LLM"
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            Path: /startsf
+            Method: POST
+            RestApiId: !Ref RESTAPIStartSF
+
+  SolutionTableDDB:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        -
+          AttributeName: "PK"
+          AttributeType: "S"
+        -
+          AttributeName: "SK"
+          AttributeType: "S"
+      KeySchema:
+        -
+          AttributeName: "PK"
+          KeyType: "HASH"
+        -
+          AttributeName: "SK"
+          KeyType: "RANGE"
+      ProvisionedThroughput:
+        ReadCapacityUnits: "5"
+        WriteCapacityUnits: "5"
+      TableName: "SolutionTableDDB"
+
+
+  ResultDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: "llmeval_result"
+
+
+
+#REGAS related resource
+  REGASLambdaEvaluation:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: llm_eval_solution_regas_evaluation
+      Handler: evaluate_ragas_handler.lambda_handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 10240
+      Timeout: 900
+      EphemeralStorage:
+        Size: 1024
+      Environment:
+        Variables:
+          LIB_BUCKET: !Sub 'eval-${AWS::AccountId}-${AWS::Region}'
+          LIB_FILE: "lambda_extra_package.zip"
+          RESULTBUCKET: !Sub '${EvaluationBucket}'
+          ResultDatabase: !Ref ResultDatabase
+          KB_ID: !Ref KnowledgeBaseWithAoss
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - AmazonBedrockFullAccess
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - glue:GetTable
+                - glue:GetDatabase
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:BatchCreatePartition
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+                - s3:HeadObject
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}'
+                - !Sub 'arn:aws:s3:::eval-${AWS::AccountId}-${AWS::Region}/*'
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+
+  REGASLambdaEvaluationPreprocess:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ragaseval_input_preprocess
+      Handler: ragaseval_input_preprocess.lambda_handler
+      Runtime: python3.10
+      CodeUri: ../lambda
+      MemorySize: 10240
+      Timeout: 900
+      EphemeralStorage:
+        Size: 1024
+      Environment:
+        Variables:
+          LIB_BUCKET: !Sub 'eval-${AWS::AccountId}-${AWS::Region}'
+          LIB_FILE: "lambda_extra_package.zip"
+          RESULTBUCKET: !Sub '${EvaluationBucket}'
+          ResultDatabase: !Ref ResultDatabase
+          KB_ID: !Ref KnowledgeBaseWithAoss
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - glue:GetTable
+                - glue:GetDatabase
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:BatchCreatePartition
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+
+  DataAccessPolicy:
+    Type: 'AWS::OpenSearchServerless::AccessPolicy'
+    Properties:
+      Name: kb-access-policy
+      Type: data
+      Description: Data Access policy for collection
+      Policy: !Sub >-
+        [{"Description":"Access for cfn user","Rules":[{"ResourceType":"index","Resource":["index/*/*"],"Permission":["aoss:*"]},
+        {"ResourceType":"collection","Resource":["collection/${CollectionName}"],"Permission":["aoss:*"]}],
+        "Principal":[
+        "${KnowledgeBaseRole.Arn}",
+        "${LambdaExecutionRole.Arn}"
+        ]}]
+    DependsOn: 
+      - KnowledgeBaseRole
+      - LambdaExecutionRole
+
+  NetworkPolicy:
+    Type: 'AWS::OpenSearchServerless::SecurityPolicy'
+    Properties:
+      Name: kb-network-policy
+      Type: network
+      Description: Network policy for kbcollection collection
+      Policy: !Sub >-
+        [{"Rules":[{"ResourceType":"collection","Resource":["collection/${CollectionName}"]}, {"ResourceType":"dashboard","Resource":["collection/${CollectionName}"]}],"AllowFromPublic":true}]
+
+
+
+  EncryptionPolicy:
+    Type: 'AWS::OpenSearchServerless::SecurityPolicy'
+    Properties:
+      Name: kb-encryption-policy
+      Type: encryption
+      Description: Encryption policy for kbcollection collection
+      Policy: !Sub >-
+        {"Rules":[{"ResourceType":"collection","Resource":["collection/${CollectionName}"]}],"AWSOwnedKey":true}
+
+  Collection:
+    Type: 'AWS::OpenSearchServerless::Collection'
+    Properties:
+      Name: !Ref CollectionName
+      Type: VECTORSEARCH
+      Description: Collection to holds timeseries data
+    DependsOn: 
+      - EncryptionPolicy
+      - NetworkPolicy
+      - DataAccessPolicy
+#
+  KnowledgeBaseBucket:
+    Type: 'AWS::S3::Bucket'
+    Properties:
+      BucketName:
+        Fn::Sub: 'bedrock-kb-${AWS::AccountId}-${AWS::Region}'
+
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "kb-role-${AWS::AccountId}-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Ref KnowledgeBaseRolePolicy
+      Policies:
+        - PolicyName: BedrockKnowledgeBasePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:ListBucket'
+                Resource:
+                  - !Sub 'arn:aws:s3:::${KnowledgeBaseBucket}'
+                  - !Sub 'arn:aws:s3:::${KnowledgeBaseBucket}/*'
+              - Effect: Allow
+                Action:
+                  - 'bedrock:*'
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - 'aoss:APIAccessAll'
+                Resource: '*'
+
+  KnowledgeBaseRolePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - 'opensearchserverless:BatchGetDocuments'
+              - 'opensearchserverless:BatchPutDocuments'
+              - 'opensearchserverless:DeleteCollection'
+              - 'opensearchserverless:DeleteDocument'
+              - 'opensearchserverless:DescribeCollection'
+              - 'opensearchserverless:DescribeDocumentPath'
+              - 'opensearchserverless:GetDocument'
+              - 'opensearchserverless:ListCollections'
+              - 'opensearchserverless:ListDocumentPaths'
+              - 'opensearchserverless:UpdateCollection'
+            Resource: [ "*" ] #!GetAtt OpenSearchCollection.Arn
+
+
+  KnowledgeBaseWithAoss:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: "KnowledgeBase"
+      Description: "KnowledgeBase for LLM Evaluation Pipeline"
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: "VECTOR"
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+      StorageConfiguration:
+        Type: "OPENSEARCH_SERVERLESS"
+        OpensearchServerlessConfiguration:
+          CollectionArn: !GetAtt Collection.Arn
+          VectorIndexName: !Ref IndexName
+          FieldMapping:
+            VectorField: "bedrock-knowledge-base-default-vector"
+            TextField: "AMAZON_BEDROCK_TEXT_CHUNK"
+            MetadataField: "AMAZON_BEDROCK_METADATA"
+    DependsOn: 
+      - VectorIndex
+      - DataAccessPolicy
+
+  KnowledgeBaseDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !Ref KnowledgeBaseWithAoss
+      Name: "KnowledgeBaseDataSource"
+      Description: "KnowledgeBase data soruce"
+      DataSourceConfiguration:
+        Type: "S3"
+        S3Configuration:
+          BucketArn:
+            !Join
+            - ''
+            - - 'arn:aws:s3:::'
+              - !Ref KnowledgeBaseBucket
+          InclusionPrefixes: [ "knowledgesource/" ]
+
+  LambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Code:
+        S3Bucket: !Sub "eval-${AWS::AccountId}-${AWS::Region}"
+        S3Key: custom_resource/lambda_function.zip
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.10
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          OPENSEARCH_HOSTNAME: !GetAtt Collection.Id
+          OPENSEARCH_INDEX_NAME: !Ref IndexName
+          EMBEDDING_MODEL: amazon.titan-embed-text-v2:0
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "cr-role-${AWS::AccountId}-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: OpenSearchPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'opensearchserverless:BatchGetCollection'
+                  - 'opensearchserverless:ListCollections'
+                  - 'opensearchserverless:BatchGetVpcEndpoint'
+                  - 'opensearchserverless:ListVpcEndpoints'
+                  - 'opensearchserverless:CreateSecurityPolicy'
+                  - 'opensearchserverless:GetSecurityPolicy'
+                  - 'opensearchserverless:UpdateSecurityPolicy'
+                  - 'opensearchserverless:ListSecurityPolicies'
+                  - 'opensearchserverless:CreateAccessPolicy'
+                  - 'opensearchserverless:GetAccessPolicy'
+                  - 'opensearchserverless:UpdateAccessPolicy'
+                  - 'opensearchserverless:ListAccessPolicies'
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - 'aoss:APIAccessAll'
+                Resource: '*'
+        - PolicyName: BedrockPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'bedrock:InvokeModel'
+                Resource: 
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+
+  VectorIndex:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt LambdaFunction.Arn
+      CollectionArn: !GetAtt Collection.Arn
+      IndexName: !Ref IndexName
+      EmbeddingModel: amazon.titan-embed-text-v2:0
+
+
+  EvaluateLLMStateMachineRAGAS:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: Evaluate-RAGASEval
+      DefinitionString:
+        Fn::Sub:
+          - |-
+            {
+              "StartAt": "RAGASEval_input_preprocess",
+              "States": {
+                "RAGASEval_input_preprocess": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "OutputPath": "$.Payload",
+                  "Parameters": {
+                    "Payload.$": "$",
+                    "FunctionName": "${RAGSEvalInputPreprocessorArn}"
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "RAGASMap"
+                },
+                "RAGASMap": {
+                  "Type": "Map",
+                  "ItemProcessor": {
+                    "ProcessorConfig": {
+                      "Mode": "INLINE"
+                    },
+                    "StartAt": "RAGAS_Evaluation",
+                    "States": {
+                      "RAGAS_Evaluation": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:states:::lambda:invoke",
+                        "OutputPath": "$.Payload",
+                        "Parameters": {
+                          "Payload": {
+                            "executionId.$": "$$.Execution.Id",
+                            "input.$": "$"
+                          },
+                          "FunctionName": "${RAGSEvaluationArn}"
+                        },
+                        "Retry": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "IntervalSeconds": 1,
+                            "MaxAttempts": 3,
+                            "BackoffRate": 2
+                          }
+                        ],
+                        "End": true
+                      }
+                    }
+                  },
+                  "End": true,
+                  "MaxConcurrency": 2,
+                  "ItemsPath": "$.result"
+                }
+              }
+            }
+          - {
+            RAGSEvaluationArn: !GetAtt REGASLambdaEvaluation.Arn,
+            RAGSEvalInputPreprocessorArn: !GetAtt REGASLambdaEvaluationPreprocess.Arn
+          }
+      RoleArn: !GetAtt LLMIEvaluationStatesExecutionRole.Arn
+
+  LLMEvalStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: Evaluate-LLMEval
+      DefinitionString:
+        Fn::Sub:
+          - |-
+            {
+              "StartAt": "LLMEval_input_preprocess",
+              "States": {
+                "LLMEval_input_preprocess": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "OutputPath": "$.Payload",
+                  "Parameters": {
+                    "Payload.$": "$",
+                    "FunctionName": "${LLMEvalInputProcessorLambdaArn}"
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "States.ALL"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "LLMEvalMap"
+                },
+                "LLMEvalMap": {
+                  "Type": "Map",
+                  "ItemProcessor": {
+                    "ProcessorConfig": {
+                      "Mode": "INLINE"
+                    },
+                    "StartAt": "LLMEvaluate",
+                    "States": {
+                      "LLMEvaluate": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:states:::lambda:invoke",
+                        "Parameters": {
+                          "FunctionName": "${LLMEvalLambdaArn}",
+                          "Payload": {
+                            "execution_id.$": "$$.Execution.Id",
+                            "input.$": "$"
+                          }
+                        },
+                        "Retry": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "IntervalSeconds": 1,
+                            "MaxAttempts": 3,
+                            "BackoffRate": 2
+                          }
+                        ],
+                        "Catch": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "Next": "NoResult"
+                          }
+                        ],
+                        "End": true,
+                        "ResultSelector": {
+                          "result.$": "$.Payload"
+                        },
+                        "ResultPath": "$.result"
+                      },
+                      "NoResult": {
+                        "Type": "Succeed"
+                      }
+                    }
+                  },
+                  "ItemsPath": "$.result",
+                  "End": true,
+                  "MaxConcurrency": 1
+                }
+              }
+            }
+          - {
+            LLMEvalInputProcessorLambdaArn: !GetAtt ValidateLLMEvaluateInput.Arn,
+            LLMEvalLambdaArn: !GetAtt EvaluateLLM.Arn
+          }
+      RoleArn: !GetAtt LLMIEvaluationStatesExecutionRole.Arn
+
+  FMEvalStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: Evaluate-FMEval
+      DefinitionString:
+        Fn::Sub:
+          - |-
+            {
+              "StartAt": "FMEval_input_preprocessor",
+              "States": {
+                "FMEval_input_preprocessor": {
+                  "Type": "Task",
+                  "Resource": "arn:aws:states:::lambda:invoke",
+                  "OutputPath": "$.Payload",
+                  "Parameters": {
+                    "Payload.$": "$",
+                    "FunctionName": "${FMEvalValidationInputArn}"
+                  },
+                  "Retry": [
+                    {
+                      "ErrorEquals": [
+                        "Lambda.ServiceException",
+                        "Lambda.AWSLambdaException",
+                        "Lambda.SdkClientException",
+                        "Lambda.TooManyRequestsException"
+                      ],
+                      "IntervalSeconds": 1,
+                      "MaxAttempts": 3,
+                      "BackoffRate": 2
+                    }
+                  ],
+                  "Next": "FMEvalMap"
+                },
+                "FMEvalMap": {
+                  "Type": "Map",
+                  "ItemProcessor": {
+                    "ProcessorConfig": {
+                      "Mode": "INLINE"
+                    },
+                    "StartAt": "FMEvaluate",
+                    "States": {
+                      "FMEvaluate": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:states:::lambda:invoke",
+                        "Parameters": {
+                          "FunctionName": "${EvaluateMetricArn}",
+                          "Payload.$": "$"
+                        },
+                        "Retry": [
+                          {
+                            "ErrorEquals": [
+                              "States.ALL"
+                            ],
+                            "IntervalSeconds": 1,
+                            "MaxAttempts": 3,
+                            "BackoffRate": 2
+                          }
+                        ],
+                        "End": true,
+                        "ResultSelector": {
+                          "result.$": "$.Payload"
+                        },
+                        "ResultPath": "$.result"
+                      }
+                    }
+                  },
+                  "ItemsPath": "$.result",
+                  "End": true,
+                  "MaxConcurrency": 5
+                }
+              }
+            }
+          - {
+            FMEvalValidationInputArn: !GetAtt FMEvalValidationInput.Arn,
+            EvaluateMetricArn: !GetAtt EvaluateMetric.Arn,
+          }
+      RoleArn: !GetAtt LLMIEvaluationStatesExecutionRole.Arn
+
+### llmeter related
+  LLMeter:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: llmeter_lambda
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.10
+      CodeUri:
+        Bucket: !Sub "eval-${AWS::AccountId}-${AWS::Region}"
+        Key: "llmetersample/lambda_function.zip"
+      MemorySize: 10240
+      Timeout: 200
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:336392948345:layer:AWSSDKPandas-Python310:20
+      Environment:
+        Variables:
+          RESULTBUCKET: !Sub '${EvaluationBucket}'
+          ResultDatabase: !Ref ResultDatabase
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource: !GetAtt SolutionTableDDB.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}'
+                - !Sub 'arn:aws:s3:::${EvaluationBucket}/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - glue:GetTable
+                - glue:GetDatabase
+                - glue:CreateTable
+                - glue:UpdateTable
+                - glue:BatchCreatePartition
+              Resource:
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${ResultDatabase}'
+                - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${ResultDatabase}/*'
+
+
+Outputs:
+  APIGatewayEndpoint:
+    Description: "API Gateway endpoint URL for Prod stage"
+    Value: !Sub "https://${RESTAPIStartSF}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+    Export:
+      Name: !Sub "${AWS::StackName}-APIGatewayEndpoint"
+  KnowledgeBaseWithAoss:
+    Description: "KnowledgeBase with aoss"
+    Value: !Ref KnowledgeBaseWithAoss
+    Export:
+      Name: !Sub "KnowledgeBaseWithAoss"
+  KnowledgeBaseDataSource:
+    Description: "KnowledgeBaseDataSource"
+    Value: !GetAtt KnowledgeBaseDataSource.DataSourceId
+    Export:
+      Name: !Sub "KnowledgeBaseDataSource"
